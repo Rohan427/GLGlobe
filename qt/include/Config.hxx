@@ -14,7 +14,11 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include "DataObjects.hxx"
 
+
+// Global debug flag
+#define DEBUG false
 
 class Config : public configuration::Configuration
 {
@@ -64,6 +68,11 @@ class Config : public configuration::Configuration
         float GBI_BOOST;
         float ICBM_BOOST;
         float BOOST_SECONDS;
+
+        QString launchTable = "missile_launch.csv";
+        QString guidanceTable = "missile_stages.csv";
+
+        DataObjects::MissileCatalog* missileCatalog;
 
         struct ConfigErr
         {

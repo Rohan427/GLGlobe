@@ -8,7 +8,6 @@
 #endif
 
 #include "Utility.hxx"
-#include "DataObjects.hxx"
 #include <QObject>
 #include <QVector3D>
 #include <QString>

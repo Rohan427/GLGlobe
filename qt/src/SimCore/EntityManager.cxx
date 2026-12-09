@@ -511,13 +511,12 @@ namespace SimCore
             duration = now.time_since_epoch();
             msecs = std::chrono::duration_cast<std::chrono::milliseconds> (duration).count();
 
-
             // Missile times
             m_duration = std::chrono::duration_cast<std::chrono::microseconds> (now - lastTickTime);
             lastTickTime = now;
 
-            // Convert microseconds to fractional elapsed seconds parameter, passed to missile physics engine
-            frameDeltaSeconds = static_cast<float> (m_duration.count()) / 1000000.0f;
+            // Convert microseconds to fractional elapsed seconds parameter, passed to CPU missile physics engine
+            frameDeltaSeconds = static_cast<float> ((m_duration.count()) / 1e6f) * Globe::timeScale;
 
             currentSize = m_entities.size();
             satCount     = m_entities.size();
@@ -549,17 +548,18 @@ namespace SimCore
                                 // ZERO-COPY INJECTION: Stream calculations straight to the GPU pointer.
                                 // Because each thread manages separate indices, they write safely with ZERO lock contention.
                                 realPosition = entity->getPosition();
-                                
+
                                 m_persistentBufferPtr[i].position = QVector4D (realPosition.x(),
                                                                                realPosition.y(),
                                                                                realPosition.z(),
                                                                                1.0f
                                                                               );
-                                this->m_persistentBufferPtr[i].velocity.setW (1.0f); // Status flag: Active Satellite
+                                this->m_persistentBufferPtr[i].velocity.setW (DataObjects::TYPE_SGP4_SATELLITE); // Status flag: Active Satellite
                             }
                         }
-
+#if DEBUG
                         SIM_LOG (LM_DEBUG, QString ("Release SAT lock %1").arg (localThreadId));
+#endif
                         m_vectorLock.release();
                     }
                     else
@@ -586,33 +586,85 @@ namespace SimCore
                             if (m < m_missiles.size())
                             {
                                 Objects::GuidedMissile* missile = m_missiles[m];
-                                
+
                                 if (missile)
                                 {
                                     if (missile->isActive())
                                     {
                                         int i = missile->getSsboIndex();
-                                        std::cout << std::fixed    << std::setprecision (10)
-                                                  << "  Pos:   ("  << m_persistentBufferPtr[i].position.x()
-                                                  << ", "          << m_persistentBufferPtr[i].position.y()
-                                                  << ", "          << m_persistentBufferPtr[i].position.z()
-                                                  << ", "          << m_persistentBufferPtr[i].position.w()
-                                                  << ")\n"
-                                                  << "  Boost:  "  << m_persistentBufferPtr[i].metadata.y()
-                                                  << "\n"
-                                                  << "  Vel:   ("  << m_persistentBufferPtr[i].velocity.x()
-                                                  << ", "          << m_persistentBufferPtr[i].velocity.y()
-                                                  << ", "          << m_persistentBufferPtr[i].velocity.z()
-                                                  << ", "          << m_persistentBufferPtr[i].velocity.w()
-                                                  << ")\n"
-                                                  << "  Boost t: " << m_persistentBufferPtr[i].tactical.x()
-                                                  << "\n"
-                                                  << "  Max Spd: " << m_persistentBufferPtr[i].tactical.y()
-                                                  << "\n"
-                                                  << "  State:   " << m_persistentBufferPtr[i].metadata.z()
-                                                  << "\n"          << std::endl;
+//#if DEBUG
+                                      if (m_persistentBufferPtr[i].guidance1.w() == DataObjects::MSL_STAGE_BUS)
+                                        {
+                                            std::cout << "EntityManager::svc" << std::endl;
+                                            std::cout << std::fixed      << std::setprecision (10)
+                                                      << "  Version:   " << m_persistentBufferPtr[i].debug5.w() << std::endl
+                                                      << "  Type:      " << m_persistentBufferPtr[i].metadata.w() << std::endl
+                                                      << "  Stage:     " << m_persistentBufferPtr[i].guidance1.w() << std::endl
+                                                      << "  Max Spd:   " << m_persistentBufferPtr[i].tactical.y() << std::endl
+                                                      << "  State:     " << m_persistentBufferPtr[i].metadata.z() << std::endl;
 
-                                        missile->updateMissileFromGPU (m_persistentBufferPtr[i]);
+                                            if (m_persistentBufferPtr[i].debug5.x() == 1.0f)
+                                            std::cout << "  RK4 THRUST " << std::endl;
+                                            else
+                                            std::cout << "  RK4 BALLISTIC " << std::endl;
+                                            //std::cout << "    Spd in:  " << m_persistentBufferPtr[i].debug5.y() << std::endl
+                                            //          << "    Spd out: " << m_persistentBufferPtr[i].debug5.z() << std::endl
+                                            //          << "    dtime:   " << m_persistentBufferPtr[i].debug4.w() << std::endl
+                                            //          << "    k1_a1   (" << m_persistentBufferPtr[i].debug1.x()
+                                            //          << ", "            << m_persistentBufferPtr[i].debug1.y()
+                                            //          << ", "            << m_persistentBufferPtr[i].debug1.z()
+                                            //          << ")"             << std::endl
+                                            //          << "    k1_a2   (" << m_persistentBufferPtr[i].debug2.x()
+                                            //          << ", "            << m_persistentBufferPtr[i].debug2.y()
+                                            //          << ", "            << m_persistentBufferPtr[i].debug2.z()
+                                            //          << ")"             << std::endl
+                                            //          << "    k1_a3   (" << m_persistentBufferPtr[i].debug3.x()
+                                            //          << ", "            << m_persistentBufferPtr[i].debug3.y()
+                                            //          << ", "            << m_persistentBufferPtr[i].debug3.z()
+                                            //          << ")"             << std::endl
+                                            //          << "    k1_a4   (" << m_persistentBufferPtr[i].debug4.x()
+                                            //          << ", "            << m_persistentBufferPtr[i].debug4.y()
+                                            //          << ", "            << m_persistentBufferPtr[i].debug4.z()
+                                            //          << ")"             << std::endl
+                                            std::cout 
+
+                                                      << "  Pos:      (" << m_persistentBufferPtr[i].position.x()
+                                                      << ", "            << m_persistentBufferPtr[i].position.y()
+                                                      << ", "            << m_persistentBufferPtr[i].position.z()
+                                                      << ", "            << m_persistentBufferPtr[i].position.w()
+                                                      << ")"             << std::endl
+                                                      << "  Tgt:      (" << m_persistentBufferPtr[i].guidance1.x()
+                                                      << ", "            << m_persistentBufferPtr[i].guidance1.y()
+                                                      << ", "            << m_persistentBufferPtr[i].guidance1.z()
+                                                      << ")"             << std::endl
+                                                      << "  Boost:     " << m_persistentBufferPtr[i].metadata.y() << std::endl
+                                                      //<< "  Spd Irk4:  " << m_persistentBufferPtr[i].debug5.y() << std::endl
+                                                      //<< "  Spd Ork4:  " << m_persistentBufferPtr[i].debug5.z() << std::endl
+                                                      //<< "  Spd Out:   " << m_persistentBufferPtr[i].debug4.w() << std::endl
+                                                      << "  Vel:      (" << m_persistentBufferPtr[i].velocity.x()
+                                                      << ", "            << m_persistentBufferPtr[i].velocity.y()
+                                                      << ", "            << m_persistentBufferPtr[i].velocity.z()
+                                                      << ", "            << m_persistentBufferPtr[i].velocity.w()
+                                                      << ")"             << std::endl
+                                                      << "  Boost t:   " << m_persistentBufferPtr[i].tactical.x() << std::endl
+                                                      << "  Angledeg:  " << m_persistentBufferPtr[i].debug3.w() << std::endl
+                                                      << "  MissKm:    " << m_persistentBufferPtr[i].debug4.w() << std::endl
+                                                      << "  cosA:      " << m_persistentBufferPtr[i].debug5.y() << std::endl
+                                                      << "  AlngTrk:   " << m_persistentBufferPtr[i].debug5.z() << std::endl
+
+                                                      << std::setprecision (5)
+                                                      << "  Mass:      " << m_persistentBufferPtr[i].tactical.w() << std::endl
+                                                      << "  Alt:       " << m_persistentBufferPtr[i].debug2.w() << std::endl
+                                                      << "  Frames:    " << m_persistentBufferPtr[i].debug1.w() << std::endl << std::endl;
+                                        }
+//#endif 
+
+                                        if (missile->updateMissileFromGPU (m_persistentBufferPtr[i], m_currentTimeF))
+                                        {
+                                            m_persistentBufferPtr[i].guidance3.setW (DataObjects::MSL_STAGE_CONTINUE);
+                                            m_persistentBufferPtr[i].metadata2.setW (m_currentTimeF);
+                                        }
+
                                         bool isDetected =
                                             missile->isInsideSensorVolume (missile->getPosition(),
                                                                            m_tracker->m_filterActive,
@@ -620,6 +672,7 @@ namespace SimCore
                                                                            m_tracker->m_detectionRange -
                                                                            Globe::globeRadius
                                                                           );
+                                        
                                         // 1. Advance linear trajectory curves using CPU mathematical tracking
                                         missile->updatePhysics (m_persistentBufferPtr[i],
                                                                 frameDeltaSeconds, isDetected
@@ -633,7 +686,9 @@ namespace SimCore
                             }
                         }
 
+#if DEBUG
                         SIM_LOG (LM_DEBUG, QString ("Release MIS lock %1").arg (localThreadId));
+#endif
                         m_vectorLock.release();
                     }
                     else
@@ -843,13 +898,19 @@ namespace SimCore
                         m_persistentBufferPtr[i].metadata.setW (typeId);           // Missile type
                         m_persistentBufferPtr[i].tactical.setX (::Config::getInstance().BOOST_SECONDS); // Boost time
                         m_persistentBufferPtr[i].tactical.setY (glUnitsPerSecond); // Max speed of missile
-                        m_persistentBufferPtr[i].tactical.setZ (0.0f);             // N/A
-                        m_persistentBufferPtr[i].tactical.setW (0.0f);             // N/A
+                        m_persistentBufferPtr[i].tactical.setZ (36030.0f);         // Mass
+                        m_persistentBufferPtr[i].tactical.setW (Globe::Physics::getAtmosphericDensity (5.0f)); // Atmospheric density
 
                         // === CPU-side GuidedMissile object ===
                         int uniqueId = static_cast<int> (m_missiles.size()) + 1000;
                         Objects::GuidedMissile* missile = new Objects::GuidedMissile (uniqueId, i, origin, target);
-                        missile->updateMissileFromGPU (m_persistentBufferPtr[i]);
+
+                        // Update missile datya and reset GPU time if a stage update was processed
+                        if (missile->updateMissileFromGPU (m_persistentBufferPtr[i], m_currentTimeF))
+                        {
+                            m_persistentBufferPtr[i].guidance3.setW (DataObjects::MSL_STAGE_CONTINUE);
+                            m_persistentBufferPtr[i].metadata2.setW (m_currentTimeF);
+                        }
 
                         if (isInterceptor)
                         {
@@ -903,6 +964,101 @@ namespace SimCore
         SIM_LOG (LM_WARNING, "No available missile slots");
         m_vectorLock.release();
     } // END: injectGpuThreat (const QVector3D& origin, const QVector3D& target)
+
+
+    void EntityManager::injectGpuThreatFromCity (const QVector3D& origin, const QVector3D& target)
+    {
+        std::cout << "EntityManager::injectGpuThreatFromCity" << std::endl;
+
+        if (m_vectorLock.acquire() == 0)
+        {
+            const size_t maxMissiles = static_cast<size_t> (::Config::getInstance().MAX_MISSILES);
+
+            // Honor the strict catalog firewall boundary to protect the SGP4 satellite tracks
+            size_t tacticalStartSlot  = static_cast<size_t> (::Config::getInstance().MAX_SAT_BUFF_SZ);
+            const size_t totalSlots = static_cast<size_t> (::Config::getInstance().MAX_OBJECTS);
+
+            if (m_missiles.size() < maxMissiles)
+            {
+                // Find first available dead slot in tactical zone
+                for (size_t i = tacticalStartSlot; i < totalSlots; ++i)
+                {
+                    if (m_persistentBufferPtr[i].metadata.w() == 0.0f)   // Dead slot
+                    {
+                        float typeId           = DataObjects::TYPE_INCOMING_THREAT;
+                        float targetMach       = ::Config::getInstance().MAX_ICBM_SPD;
+                        float glUnitsPerSecond = targetMach * Globe::glScaleFactor;
+
+                        // === GPU-side injection ===
+                        m_persistentBufferPtr[i].position = QVector4D (origin.x(), origin.y(), origin.z(), 1.0f);
+
+                        Objects::GuidedMissile* missile =  Globe::Physics::generateICBMLaunchParameters
+                                                           (origin,
+                                                            target,
+                                                            static_cast<int> (DataObjects::ICBM_Type::LGM_30G), 
+                                                            m_persistentBufferPtr[i]
+                                                           );
+
+                        // === CPU-side GuidedMissile object ===
+                        int uniqueId = static_cast<int> (m_missiles.size()) + 1000;
+
+                        missile->setMissileIDs (uniqueId, i);
+                        m_missiles.push_back (missile);
+
+                        SIM_LOG (LM_INFO, QString ("TACTICAL INJECTOR: Spawned %1 MSL-%2 into SSBO Slot %3")
+                                 .arg ("ICBM")
+                                 .arg (uniqueId)
+                                 .arg (i)
+                                );
+                        std::cout << std::fixed     << std::setprecision (10)
+                                  << "  Pos:     (" << m_persistentBufferPtr[i].position.x()
+                                  << ", "           << m_persistentBufferPtr[i].position.y()
+                                  << ", "           << m_persistentBufferPtr[i].position.z()
+                                  << ", "           << m_persistentBufferPtr[i].position.w()
+                                  << ")\n"
+                                  << "  Boost(N): " << m_persistentBufferPtr[i].metadata.y()
+                                  << "\n"
+                                  << "  Vel:     (" << m_persistentBufferPtr[i].velocity.x()
+                                  << ", "           << m_persistentBufferPtr[i].velocity.y()
+                                  << ", "           << m_persistentBufferPtr[i].velocity.z()
+                                  << ", "           << m_persistentBufferPtr[i].velocity.w()
+                                  << ")\n"
+                                  << "  Boost t:  " << m_persistentBufferPtr[i].tactical.x()
+                                  << "\n"
+                                  << "  Max Spd:  " << m_persistentBufferPtr[i].tactical.y()
+                                  << "\n"
+                                  << "  State:    " << m_persistentBufferPtr[i].metadata.z()
+                                  << "\n"           << std::setprecision (5)
+                                  << "  Stage:    " << m_persistentBufferPtr[i].guidance1.w()
+                                  << "\n"
+                                  << "  Mass:     " << m_persistentBufferPtr[i].tactical.w()
+                                  << "\n"
+                                  << "  Alt:      " << m_persistentBufferPtr[i].debug5.x()
+                                  << "\n"
+                                  << "  Frames:   " << m_persistentBufferPtr[i].debug1.w()
+                                  << "\n"           << std::endl;
+
+                        m_persistentBufferPtr[i].guidance3.setW (DataObjects::MSL_STAGE_CONTINUE);
+                        m_persistentBufferPtr[i].metadata2.setW (m_currentTimeF);
+
+                        m_vectorLock.release();
+                        return;
+                    } // END-F: if (m_persistentBufferPtr[i].metadata.w() == 0.0f)
+                } // END-FOR: for (size_t i = ...)
+            }
+            else
+            {
+                SIM_LOG (LM_WARNING, "Missile limit reached - dropping spawn");
+            } // ENd-IFELSE: if (m_missiles.size() < maxMissiles)
+        }
+        else
+        {
+            SIM_LOG (LM_WARNING, "injectGpuThreat: Failed to acquire lock");
+        }
+
+        SIM_LOG (LM_WARNING, "No available missile slots");
+        m_vectorLock.release();
+    } // END: injectGpuThreatFromCity (const QVector3D& origin, const QVector3D& target)
 
 
     void EntityManager::clearSatelliteBufferZone()

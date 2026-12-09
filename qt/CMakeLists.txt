@@ -97,6 +97,7 @@ set (SOURCES
     ${SOURCE_ROOT}/SimCore/EntityManager.cxx
     ${SOURCE_ROOT}/Network/CelesTrakSource.cxx
     ${SOURCE_ROOT}/Globe/FontManager.cxx
+    ${SOURCE_ROOT}/Globe/Physics.cxx
     ${SOURCE_ROOT}/Objects/GuidedMissile.cxx
 )
 
@@ -104,6 +105,7 @@ set (HEADERS
     "$ENV{SPG4_HEADERS}/SGP4.h"
     "$ENV{SPG4_HEADERS}/Tle.h"
     ${GLAD_INCLUDE}/glad/gl.h
+    ${HEADER_ROOT}/GlslCompat.hxx
     ${HEADER_ROOT}/Tracking.hxx
     ${HEADER_ROOT}/GuidedMissile.hxx
     ${HEADER_ROOT}/MainWindow.hxx
@@ -119,6 +121,7 @@ set (HEADERS
     ${HEADER_ROOT}/FontManager.hxx
     ${HEADER_ROOT}/SystemCapabilities.hxx
     ${HEADER_ROOT}/DataObjects.hxx
+    ${HEADER_ROOT}/Physics.hxx
     "$ENV{XTRA_INCLUDE}/rl/Json.hxx"
     "$ENV{XTRA_INCLUDE}/rl/Configuration.hxx"
 )
@@ -221,6 +224,13 @@ target_link_libraries (LegacyGLApp PRIVATE
     "$ENV{SPG4_LIB}/libsgp4s.so"
     ${ACE_LIBRARY}
     "$ENV{XTRA_LIB}/rel/rl/librllibconfig.so"
+)
+
+# Match host CPU FMA instructions with RDNA 3 hardware FMA
+target_compile_options (LegacyGLApp PRIVATE
+    -march=native
+    -ffp-contract=fast
+    -fno-math-errno
 )
 
 target_include_directories (LegacyGLApp PRIVATE

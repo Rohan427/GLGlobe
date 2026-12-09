@@ -22,12 +22,7 @@
 #include <QImageReader>
 #include <QDateTime>
 #include <QPainter>
-#include <QFile>
-#include <QFileInfo>
 #include <QtMath>
-#include <QFile>
-#include <QDir>
-#include <QFileInfo>
 #include <QTimer>
 
 #include "Tle.h"
@@ -77,9 +72,12 @@ namespace SimCore
         private:
             Q_OBJECT
 
+            float m_frameCount;
+
             // Critical for all simulation timing
             QElapsedTimer m_frameTimer;
             float m_masterDeltaTimeSec = 0.001f; // Class-scoped master time reference variable
+            double m_simTimeSec        = 0.0;    // high-resolution time accumulator
 
             GLuint textureID = 0;
             GLuint dayTextureID = 0;

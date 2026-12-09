@@ -13,7 +13,7 @@ layout (location = 0) out vec2 vTexCoord;
 void main()
 {
     vTexCoord = uv;
-    vec4 projectedPos = mvp * vec4(anchor, 1.0);
+    vec4 projectedPos = mvp * vec4 (anchor, 1.0);
 
     // 1. Convert pixel offsets to Normalized Device Coordinates
     // Divide by viewportSize to turn pixels into a ratio (0.0 to 1.0)

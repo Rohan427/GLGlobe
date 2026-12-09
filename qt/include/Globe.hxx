@@ -32,6 +32,7 @@ namespace Globe
     //{
     //    public:
             // Shared matrix variables
+            inline float timeScale = 3.0f;
             inline QMatrix4x4 modelMatrix;
             inline QMatrix4x4 viewMatrix;
             inline QMatrix4x4 projectMatrix;
@@ -40,7 +41,7 @@ namespace Globe
 
             // Shader program for compute tasks
             inline QOpenGLShaderProgram* m_computeProgram;
-            inline QElapsedTimer timer;            
+            inline QElapsedTimer timer;
 
             // globe settings (with defaults from above)
             inline float m_liveOffset;
@@ -49,6 +50,8 @@ namespace Globe
             inline float m_zoom;
             inline QVector2D m_offset;   // for dragging
             inline float m_ambientLevel;
+
+            inline const float EARTH_ROTATION_SPEED = 7.292115e-5f; // sidereal
 
              // Radius ::Config::DEFAULT_RADIUS, ::Config::DEFAULT_SECTORS sectors, ::Config::DEFAULT_STACKS stacks
             inline float globeRadius;
@@ -61,7 +64,9 @@ namespace Globe
             inline float glGravityConstant;
 
             // Real earth standard gravitational parameter (μ) = 398600.4418 km^3/s^2
-            inline double earthMu = 398600.4418;
+            inline double earthMu = 398600.8125;
+            inline float rhoHighAlt;
+            inline float rhoMedAltitude;
 
             // Height of labels and points above the globe. Put labels above globe, but not too far or they will "slide"
             // due to perspective and zoom changes
@@ -135,7 +140,7 @@ namespace Globe
             struct LabelVertex
             {
                 float ax, ay, az;
-                float u, v;      // Texture coordinates (From arial.png)
+                float u, v;       // Texture coordinates (From arial.png)
                 float offX, offY; // 2D offset from the anchor (To layout the letters)
             };
 

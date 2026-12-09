@@ -12,6 +12,7 @@
 #include <vector>
 #include <algorithm>
 #include "SystemCapabilities.hxx"
+#include "Physics.hxx"
 
 namespace SimCore
 {
@@ -23,7 +24,7 @@ namespace SimCore
             static EntityManager* s_instance;
             std::vector<BaseEntity*> m_entities;
             bool m_done = false;
-            qint64 m_currentTime;
+            float m_currentTimeF = 0.0f;   // what the shader sees;
             std::atomic<int> m_threadIndexer {0};
             ACE_Barrier* m_barrier = nullptr;
             int m_numThreads;
@@ -48,6 +49,18 @@ namespace SimCore
             DataObjects::GpuEntityData* m_persistentBufferPtr = nullptr;
 
             /************* Functions ******************/
+
+            void setCurrentTime (float t)
+            {
+                ACE_Guard<ACE_Thread_Mutex> guard(m_vectorLock);
+                m_currentTimeF = t;
+            }
+
+            float getCurrentTIme() const
+            {
+                ACE_Guard<ACE_Thread_Mutex> guard(m_vectorLock);
+                return m_currentTimeF;
+            }
 
             void fullRestartSimulation(); 
 
@@ -113,6 +126,7 @@ namespace SimCore
             QVector3D CalculateExplosionVector();
             void injectTestThreat (const QVector3D& launchOrigin, const QVector3D& impactTarget);
             void injectGpuThreat (const QVector3D& origin, const QVector3D& target);
+            void injectGpuThreatFromCity (const QVector3D& origin, const QVector3D& target);
             void initializeSatelliteBufferSlots();
             void clearSatelliteBufferZone();
             void synchronizeSatellitesToVRAM();

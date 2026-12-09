@@ -2,14 +2,23 @@
 
 struct GpuEntityData
 {
-    vec4 position;  // xyz = Coordinate [X,Y,Z] | w = Scale
-    vec4 velocity;  // xyz = Direction Vector  | w = Status Flag (1.0 = Live, 0.0 = Debris)
-    vec4 metadata;  // x = Lifespan Decay Timer | y = Mass Parameter
-    vec4 padding;   // Matches C++ 64-byte struct stride layout footprint
+    vec4 position;  // xyz = Position | w = Scaling factor
+    vec4 velocity;  // xyz = cartesian velocity k/s | w = speed cache
+    vec4 metadata;  // x = lifespan (debris), initial boost time | y = Thrust N | z = State ID | w = TYPE_ID
+    vec4 tactical;  // x = remaining boost time | y = max speed m/s | z = initial mass | w = new mass
+    vec4 guidance1; // xyz = aim/target pos | w = stage
+    vec4 guidance2; // x = warhead mass | y = tank mass | z = flow rate | w = # MIRVs
+    vec4 guidance3; // x = stage steer : y = Bus att thrust (N) | z = axial thrust (N) | w = Bus time
+    vec4 metadata2; // x = Missile type | y - w reserved
+    vec4 debug1;
+    vec4 debug2;
+    vec4 debug3;
+    vec4 debug4;
+    vec4 debug5;
 };
 
 // Map directly to global layout binding slot 0
-layout(std430, binding = 0) readonly buffer SimulationBlock
+layout (std430, binding = 0) readonly buffer SimulationBlock
 {
     GpuEntityData entities[];
 };
@@ -40,7 +49,7 @@ void main()
     // =========================================================================
     // OPTIMIZATION FIRST: EARLY-EXIT FILTER GATES
     // =========================================================================
-    if (filterEnabled)
+//    if (filterEnabled)
     {
         // SAFETY GATE: If the position data collapses to the Earth core, discard instantly
         // This completely prevents division-by-zero crashes on hardware
@@ -53,22 +62,22 @@ void main()
         // --- A. HORIZONTAL MAX SENSOR RANGE THRESHOLD CHECK ---
         float dist = distance (currentPos, filterCenter);
 
-        if (dist > filterRadius)
-        {
-            gl_Position = vec4 (0.0f, 0.0f, 0.0f, 0.0f); // Collapse vertex instantly
-            return;
-        }
+        //if (dist > filterRadius)
+        //{
+        //    gl_Position = vec4 (0.0f, 0.0f, 0.0f, 0.0f); // Collapse vertex instantly
+        //    return;
+        //}
 
         // --- B. PRODUCTION REPAIR: FLAT TANGENT HORIZON PLANE GUARD ---
         vec3 toSatellite = currentPos - filterCenter;
         vec3 planeNormal = normalize (filterCenter); // Upward surface normal vector
 
         // Corrected comparison mapping parameter path
-        if (dot (toSatellite, planeNormal) < -0.0005f)
-        {
-            gl_Position = vec4 (0.0f, 0.0f, 0.0f, 0.0f); // Collapse vertex instantly
-            return;
-        }
+        //if (dot (toSatellite, planeNormal) < -0.0005f)
+        //{
+        //    gl_Position = vec4 (0.0f, 0.0f, 0.0f, 0.0f); // Collapse vertex instantly
+        //    return;
+        //}
     }
 
     float status = entities[gl_VertexID].velocity.w;
@@ -82,7 +91,7 @@ void main()
     else if (typeId == 3.0f)
     {
         vColor = vec4 (0.0f, 0.8f, 1.0f, 1.0f); // Electric Blue = Defensive Interceptor
-        gl_PointSize = 8.0f;                   // Distinct 10px defense marker
+        gl_PointSize = 8.0f;                    // Distinct 10px defense marker
     }
     else if (status > 0.5f)
     {

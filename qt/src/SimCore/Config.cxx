@@ -1,6 +1,5 @@
 #include "Config.hxx"
 
-#define DEBUG
 
 float Config::getDefaultLiveOffset()
 {
@@ -308,7 +307,7 @@ float Config::getIcbmBoost()
 
 float Config::getBoostSeconds()
 {
-    BOOST_SECONDS = (float)getDouble ("boostSeconds");
+    BOOST_SECONDS = (float)getDouble ("boostSec");
 
     return BOOST_SECONDS;
 }

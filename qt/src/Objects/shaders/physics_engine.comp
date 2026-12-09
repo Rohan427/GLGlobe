@@ -1,14 +1,26 @@
 #version 460 core
 
+// physics_engine.comp GLSL shader
+
 // 64-thread wavefront execution optimized for AMD RDNA3 architecture
 layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 struct GpuEntityData
 {
-    vec4 position;  // xyz = Position, w = Scaling factor
-    vec4 velocity;  // xyz = cartesian velocity (GL/s), w = speed cache
-    vec4 metadata;  // x = Lifespan, y = Thrust, z = State ID, w = TYPE_ID
-    vec4 tactical;  // x = boost time, y = max speed (GL/s), z-w tactical
+    vec4 position;  // xyz = Position | w = Scaling factor
+    vec4 velocity;  // xyz = cartesian velocity k/s | w = speed cache
+    vec4 metadata;  // x = lifespan (debris), initial boost time | y = Thrust N | z = State ID | w = TYPE_ID
+    vec4 tactical;  // x = remaining boost time | y = max speed m/s | z = initial mass | w = new mass
+    vec4 guidance1; // xyz = aim/target pos | w = stage
+    vec4 guidance2; // x = warhead mass | y = tank mass | z = flow rate | # MIRVs
+    vec4 guidance3; // x = stage steer : y = Bus axial thrust (N) | z = Bus att thrust | w = Stage flag
+    vec4 guidance4; // x = current loft | y - w reserved
+    vec4 metadata2; // x = Missile type | y = Range ref | z = new state | w = last update time
+    vec4 debug1;
+    vec4 debug2;
+    vec4 debug3;
+    vec4 debug4;
+    vec4 debug5;
 };
 
 layout (std430, binding = 0) buffer SimulationBlock
@@ -16,53 +28,331 @@ layout (std430, binding = 0) buffer SimulationBlock
     GpuEntityData entities[];
 };
 
-layout (location = 0) uniform float deltaTime;
-layout (location = 1) uniform float globeRadius; // Currently 1.0f
+layout (location = 0) uniform float currentTime;
+layout (location = 1) uniform float globeRadius; // Default is 1.0f
 layout (location = 2) uniform float glGravity;   // Converted gravitational pull scalar (GL/s^2)
+layout (location = 3) uniform float earthOmega;  // Earth's rotation speed, sidereal
+layout (location = 4) uniform float glScaleFactor;
+layout (location = 5) uniform float framecount;
+
+const float EARTH_RADIUS_METERS = 6378.135f; //6378137.0;
+const float MU = 398600.8125f; // 3.986004418e14;
+
+const float TYPE_DEAD_SLOT        = 0.0f;  // Empty buffer array slot, skip processing
+const float TYPE_SGP4_SATELLITE   = 1.0f;  // Managed by CPU worker threads via SGP4
+const float TYPE_KINETIC_DEBRIS   = 2.0f;  // Managed by GPU Compute Shader (Falling physics)
+const float TYPE_TACTICAL_MISSILE = 3.0f;  // Managed by high-priority CPU/GPU path prediction
+const float TYPE_INCOMING_THREAT  = 4.0f;  // Ballistic trajectory math
+
+// Unified State Identifiers mapped straight to metadata.z
+const float STATE_LAUNCH_THRUST = 10.0f; // Accelerating along arc
+const float STATE_BUS           = 12.0f; // Bus guidance
+const float STATE_BALLISTIC     = 20.0f; // Pure un-thrusted gravitational re-entry
+const float STATE_TERMINATED    = 30.0f; // Impact achieved / Dead slot
+
+// Stage state change IDs
+const float MSL_STAGE_CHANGE    = 50.0f;  // Tell the CPU that the missile stage is complete
+const float MSL_STAGE_CONTINUE  = 40.0f;  // Tell the GPU that the missile stage change has been processed by the CPU
+const float MSL_STAGE_LAUNCH    = 5.0f;
+const float MSL_STAGE_1         = 4.0f;
+const float MSL_STAGE_2         = 3.0f;
+const float MSL_STAGE_3         = 2.0f;
+const float MSL_STAGE_BUS       = 1.0f;
+const float MSL_STAGE_BUS2      = 0.0f;
+
+const float MSL_STAGE_END       = 6.0f;
+
+float altitude = 0.0f;
+float deltaTime = 0.0f;
+vec3 pos = vec3 (0.0f, 0.0f, 0.0f);
+vec3 vel = vec3 (0.0f, 0.0f, 0.0f);
+vec3 aim = vec3 (0.0f, 0.0f, 0.0f);
+vec3 aimDir = vec3 (0.0f, 0.0f, 0.0f);
+vec3 velDir = vec3 (0.0f, 0.0f, 0.0f);
+float speed = 0.0f;
+vec3 up = vec3 (0.0f, 0.0f, 0.0f);
+float massFlowRate = 0.0f;      // Missile consumption rate (kg/s)
+float structuralMinMass = 0.0f; // Empty burnout mass boundary (kg)
+float tankMass = 0.0f;          // Mass of each fuel tank (not including fuel)
+float initialBoostTime = 0.0f;
+float totalInitialStageMass = 0.0f;
+float maxSpeed = 0.0f;
+
+// tiny value to avoid divide by 0
+float epsilon = 1e-6f;
+
+
+vec3 safeNormalize (vec3 v)
+{
+    float lenSq = dot (v, v);
+    return (lenSq > 1e-24f) ? (v * inversesqrt (lenSq)) : vec3 (0.0f);
+}
+
+
+// Optimized glsl atmosphere lookup
+float getAtmosphericDensity (float alt_km)
+{
+    if (alt_km >= 1000.0f || alt_km < 0.0f) return 0.0f;
+
+    float rho_0 = 0.0f; float h_0 = 0.0f; float H = 1.0f;
+
+    if      (alt_km < 25.0f)  { rho_0 = 1.225f;     h_0 = 0.0f;   H = 7.249f;  }
+    else if (alt_km < 50.0f)  { rho_0 = 4.008e-2f;  h_0 = 25.0f;  H = 6.332f;  }
+    else if (alt_km < 80.0f)  { rho_0 = 1.027e-3f;  h_0 = 50.0f;  H = 6.593f;  }
+    else if (alt_km < 120.0f) { rho_0 = 1.846e-5f;  h_0 = 80.0f;  H = 8.024f;  }
+    else if (alt_km < 200.0f) { rho_0 = 2.238e-8f;  h_0 = 120.0f; H = 30.15f;  }
+    else if (alt_km < 400.0f) { rho_0 = 2.789e-10f; h_0 = 200.0f; H = 44.15f;  }
+    else if (alt_km < 600.0f) { rho_0 = 2.915e-12f; h_0 = 400.0f; H = 59.56f;  }
+    else                      { rho_0 = 1.524e-13f; h_0 = 600.0f; H = 87.97f;  }
+
+    return rho_0 * exp (-(alt_km - h_0) / H);
+}
+
+
+vec3 evaluateAcceleration (vec3 posPhysics, vec3 velPhysics, float mass,
+                           float state, float thrustAccel, vec3 thrustDir)
+{
+    float r_mag = max (length (posPhysics), 1.0f);
+    
+    // 1. Central Gravity
+    vec3 acc = posPhysics * (-MU / (r_mag * r_mag * r_mag));
+    
+    // 2. Earth Rotation Effects (Coriolis & Centrifugal)
+    // Assumes Earth rotates around the true physical Z axis
+    vec3 omegaVec = vec3 (0.0f, earthOmega, 0.0f);
+    acc += -2.0f * cross (omegaVec, velPhysics) - cross (omegaVec, cross (omegaVec, posPhysics));
+    
+    // 3. Aerodynamic Drag (Cd = 1.20 for generic debris baseline)
+    float alt_km = (r_mag - EARTH_RADIUS_METERS);
+    altitude = alt_km;
+
+    if (alt_km > 0.0f && alt_km < 1000.0f && mass > 0.0f)
+    {
+        float rho = getAtmosphericDensity (alt_km);
+        float v_mag = length (velPhysics);
+
+        if (rho > 0.0f && v_mag > 0.0f && mass > 0.0f)
+        {
+            float area = 1.5f; // Estimated baseline area
+            float Cd = 1.2f;
+            float drag_scalar = -0.5f * rho * Cd * area / mass * v_mag;
+            acc += velPhysics * drag_scalar;
+        }
+
+        if (thrustAccel > 0.0f)
+        {
+            acc += thrustDir * thrustAccel;
+        }
+
+        return acc;
+    }
+
+    return acc;
+}
+
+
+void rk4Ballistic (vec3 velPhysics, vec3 posPhysics, float mass, float state,
+                   vec3 thrustDir, inout GpuEntityData entity)
+{
+    entity.debug5.x = 2.0f;
+    entity.debug5.y = speed;
+    entity.debug4.w = deltaTime;
+
+    // Real Newton gravity pull: a = -G * M / r^2
+    vec3 k1_v = velPhysics;
+    vec3 k1_a = evaluateAcceleration (posPhysics, k1_v, mass, state, 0, thrustDir);
+
+    vec3 k2_v = velPhysics + k1_a * deltaTime;
+    vec3 k2_a = evaluateAcceleration (posPhysics + k1_v * (deltaTime * 0.5), k2_v, mass, state, 0, thrustDir);
+
+    vec3 k3_v = velPhysics + k2_a * (deltaTime * 0.5);
+    vec3 k3_a = evaluateAcceleration (posPhysics + k2_v * (deltaTime * 0.5), k3_v, mass, state, 0, thrustDir);
+
+    vec3 k4_v = velPhysics + k3_a * deltaTime;
+    vec3 k4_a = evaluateAcceleration (posPhysics + k3_v * deltaTime, k4_v, mass, state, 0, thrustDir);
+
+    vec3 next_pos = posPhysics + (k1_v + k2_v * 2.0 + k3_v * 2.0 + k4_v) * (deltaTime / 6.0);
+    vec3 next_vel = velPhysics + (k1_a + k2_a * 2.0 + k3_a * 2.0 + k4_a) * (deltaTime / 6.0);
+
+    // RK4 debug
+    entity.debug1.xyz = k1_a;
+    entity.debug2.xyz = k2_a;
+    entity.debug3.xyz = k3_a;
+    entity.debug4.xyz = k4_a;
+
+    // Write back: scale position to OpenGL units, keep velocity in meters/second
+    entity.position.xyz = next_pos * glScaleFactor;
+
+    speed = length (next_vel);
+    vel = safeNormalize (next_vel);
+
+    entity.debug5.z = speed;
+
+    entity.velocity = vec4 (vel, speed);
+    pos = entity.position.xyz;
+}
+
+
+void rk4Thrust (vec3 velPhysics, vec3 posPhysics,
+                float state, float thrustAccel,
+                vec3 thrustDir, float N,
+                float stageBurnTimeElapsed, inout GpuEntityData entity
+               )
+{
+    entity.debug5.x = 1.0f;
+    entity.debug5.y = speed;
+    entity.debug4.w = deltaTime;
+
+    float mass_k1;
+    float mass_k2;
+    float mass_k3;
+    float mass_k4;
+
+    // RK4 Integration Step (In true Physics Space)
+    if (state != STATE_BUS)
+    {
+        float elapsed_k1 = stageBurnTimeElapsed;
+        mass_k1 = max (structuralMinMass, totalInitialStageMass - (massFlowRate * elapsed_k1));
+    }
+    else
+    {
+        mass_k1 = entity.tactical.w;
+    }
+
+    thrustAccel = (N / mass_k1) / 1000.0f;
+    vec3 k1_v = velPhysics;
+    vec3 k1_a = evaluateAcceleration (posPhysics, k1_v, mass_k1, state, thrustAccel, thrustDir);
+
+    if (state != STATE_BUS)
+    {
+        float elapsed_k2 = stageBurnTimeElapsed + (deltaTime * 0.5f);
+        mass_k2 = max (structuralMinMass, totalInitialStageMass - (massFlowRate * elapsed_k2));
+    }
+    else
+    {
+        mass_k2 = entity.tactical.w;
+    }
+
+    thrustAccel = (N / mass_k2) / 1000.0f;
+    vec3 k2_v = velPhysics + k1_a * deltaTime * 0.5f;
+    vec3 k2_a = evaluateAcceleration (posPhysics + k1_v * (deltaTime * 0.5f), k2_v, mass_k2, state, thrustAccel, thrustDir);
+
+    mass_k3 = mass_k2;
+    vec3 k3_v = velPhysics + k2_a * (deltaTime * 0.5f);
+    vec3 k3_a = evaluateAcceleration (posPhysics + k2_v * (deltaTime * 0.5f), k3_v, mass_k3, state, thrustAccel, thrustDir);
+
+
+    if (state != STATE_BUS)
+    {
+        float elapsed_k4 = stageBurnTimeElapsed + deltaTime;
+        mass_k4    = max (structuralMinMass, totalInitialStageMass - (massFlowRate * elapsed_k4));
+    }
+    else
+    {
+        mass_k4 = entity.tactical.w;
+    }
+
+    thrustAccel = (N / mass_k4) / 1000.0f;
+    vec3 k4_v = velPhysics + k3_a * deltaTime;
+    vec3 k4_a = evaluateAcceleration (posPhysics + k3_v * deltaTime, k4_v, mass_k4, state, thrustAccel, thrustDir);
+
+    vec3 next_pos = posPhysics + (k1_v + k2_v * 2.0 + k3_v * 2.0 + k4_v) * (deltaTime / 6.0f);
+    vec3 next_vel = velPhysics + (k1_a + k2_a * 2.0 + k3_a * 2.0 + k4_a) * (deltaTime / 6.0f);
+
+    if (maxSpeed > 0.0f)
+    {
+        float newSpeed = length (next_vel);
+
+        if (newSpeed > maxSpeed)
+        {
+            next_vel *= (maxSpeed / newSpeed);
+        }
+    }
+
+    // RK4 debug
+    entity.debug1.xyz = k1_a;
+    entity.debug2.xyz = k2_a;
+    entity.debug3.xyz = k3_a;
+    entity.debug4.xyz = k4_a;
+
+    // Write back: scale position to OpenGL units, keep velocity in meters/second
+    entity.position.xyz = next_pos * glScaleFactor;
+
+    speed = length (next_vel);
+    vel = safeNormalize (next_vel);
+
+    entity.debug5.z = speed;
+
+    entity.velocity = vec4 (vel, speed);
+    pos = entity.position.xyz;
+}
+
 
 void main()
 {
     uint index = gl_GlobalInvocationID.x;
 
-    // tiny value to avoid divide by 0
-    float epsilon = 1e-6;
-
     if (index >= entities.length()) return;
+
+    entities[index].debug5.w = 43;
+
+    //Thrust directions vector or ballistic direction
+    vec3 thrustDir = vec3 (0.0f);
 
     // Fetch the Type Identifier safely from the metadata block
     float entityType = entities[index].metadata.w;
     float stateId    = entities[index].metadata.z;
     
     // Skip empty or deactivated memory slots instantly
-    if (entityType == 0.0f || stateId == 30.0f) return;
+    if (entityType == TYPE_DEAD_SLOT ||
+        stateId == STATE_TERMINATED ||
+        entities[index].guidance3.w == MSL_STAGE_CHANGE
+       )
+    {
+        return;
+    }
 
-    vec3 pos = entities[index].position.xyz;
-    vec3 vel = entities[index].velocity.xyz;
-    float glUnitsPerSecond = entities[index].velocity.w;
+    pos = entities[index].position.xyz;
+    vel = entities[index].velocity.xyz;
     float distToCenter = length (pos);
-    vec3 up = pos / max (distToCenter, epsilon);
+    up = pos / max (distToCenter, epsilon);
+
+    // Get loft scalar
+    float loftScalar = entities[index].guidance4.x;
 
     // Apply Newtonian pull toward the Earth center (0,0,0)
     vec3 gravityPull = -up * (glGravity / (distToCenter * distToCenter));
+    float boostTimeLimit = max (0.0f, entities[index].tactical.x);
 
-    // Boost → ballistic (altitude and/or time)
-    float alt = distToCenter - globeRadius;
-    float boostTimeLimit = entities[index].tactical.x;
+    // Convert from OpenGL coordinate space back to real-world meters for calculation
+    vec3 posPhysics = entities[index].position.xyz / glScaleFactor;
+    vec3 velPhysics = safeNormalize (entities[index].velocity.xyz) * entities[index].velocity.w;
+    float mass = entities[index].tactical.z;
+    float state = entities[index].metadata.z;
+    aimDir = entities[index].guidance1.xyz;
+    float steer = entities[index].guidance3.x;
+    float bus = entities[index].guidance3.y;
+    float thrustAccel = 0.0f;
+    float N = 0.0f;
+    float maxSpeed = 0.0f;
+    float stageBurnTimeElapsed = 0.0f;
 
-    // Transition: Once the threat clears 1500km altitude, kick it to ballistic phase
-    float targetAltitudeThreshold = globeRadius * 1.235f;
+    deltaTime = currentTime - entities[index].metadata2.w;
+    speed     = entities[index].velocity.w;
 
     // =========================================================================
     // DYNAMIC TACTICAL BALLISTICS ROUTING ENGINE
     // =========================================================================
-    if (entityType == 1.0f || entityType == 0.0f || stateId == 30.0f)
+    // Check for objects/states that don't need processing
+    if (entityType == TYPE_SGP4_SATELLITE ||
+        entityType == TYPE_DEAD_SLOT ||
+        stateId == STATE_TERMINATED
+       )
     {
-        // TYPE_SGP4_SATELLITE: Standard clean orbit advancement
-//        pos += vel * glUnitsPerSecond * deltaTime;
-//        entities[index].position.xyz = pos;
         return; 
     }
-    else if (entityType == 2.0f)
+    // Debris and other falling objects
+    else if (entityType == TYPE_KINETIC_DEBRIS)
     {
         // TYPE_KINETIC_DEBRIS: Process gravitational falling physics on the GPU
         if (distToCenter > globeRadius)
@@ -71,95 +361,241 @@ void main()
             pos += vel * deltaTime;
 
             entities[index].metadata.x  -= deltaTime; // Tick down lifespan timer
-
-            // If the lifespan expires before crashing, dissolve the fragment cleanly
-            if (entities[index].metadata.x > targetAltitudeThreshold)
-            {
-                entities[index].metadata.z = 20.0f; // Shift to Ballistic re-entry state
-            }
         }
         else
         {
             // Impact recorded: Clear slot to make it available for recycling
-            entities[index].metadata.w = 0.0f;
-            entities[index].tactical.x = 0.0;
-            entities[index].metadata.y = 0.0;   // No more thrust
+            entities[index].metadata.w = TYPE_DEAD_SLOT;
+            entities[index].tactical.x = 0.0f;
+            entities[index].metadata.y = 0.0f;   // No more thrust
             pos = vec3 (0.0f);
             vel = vec3 (0.0f);
         }
     }
-    else if (entityType == 3.0f || entityType == 4.0f)
+    // Missiles
+    else if (entityType == TYPE_TACTICAL_MISSILE || entityType == TYPE_INCOMING_THREAT)
     {
-        if (stateId == 10.0f)
+        N           = entities[index].metadata.y;
+        maxSpeed    = entities[index].tactical.y;
+
+        aim = length (aimDir) > epsilon ? safeNormalize (aimDir) : up;
+        velDir = (speed > epsilon) ? (velPhysics / speed) : aim;
+
+        // Calculate new thrust direction based on loft and current direction. The target moves with the Earth's
+        // rotation so this must be adjusted constantly.
+        float theta = earthOmega * deltaTime; // Elapsed time since launch, or just deltaTime if integrating it
+        float c = cos (theta);
+        float s = sin (theta);
+
+        vec3 rotatedTarget = vec3 (aimDir.x * c + aimDir.z * s,
+                                   aimDir.y,
+                                   -aimDir.x * s + aimDir.z * c
+                                  );
+
+        // Write the new target location back
+        entities[index].guidance1.xyz = rotatedTarget;
+
+        // Key object data
+        massFlowRate            = entities[index].guidance2.z;
+        structuralMinMass       = entities[index].guidance2.x;
+        tankMass                = entities[index].guidance2.y;
+        initialBoostTime        = entities[index].metadata.x;
+        stageBurnTimeElapsed    = max (0.0f, initialBoostTime - boostTimeLimit);
+
+        if (stateId == STATE_LAUNCH_THRUST)
         {
-            // STATE_LAUNCH_THRUST
-            float thrustAccel = entities[index].metadata.y;
-            float maxSpeed    = entities[index].tactical.y; // glUnitsPerSecond cap (set at inject)
+            // Use this until stages are implemented
+            totalInitialStageMass   = mass;
 
-            // Safe thrust direction: along v, or radial "up" if nearly at rest
-            float speed = length (vel);
-            vec3 thrustDir = (speed > epsilon)
-                             ? (vel / speed)
-                             : up;
+            float totalFuelBurned   = massFlowRate * stageBurnTimeElapsed;
 
-            // Gravity + thrust
-            vec3 acc = gravityPull + thrustDir * thrustAccel;
+            // Burn fuel reserves linearly based on frame elapsed time
+            mass = totalInitialStageMass - totalFuelBurned;
+            mass = max (structuralMinMass, mass);
 
-            vel += acc * deltaTime;
+            // Same blend we have on the CPU when we launch
+            vec3 tmpUp = safeNormalize (posPhysics);
+            vec3 toTarget = rotatedTarget - posPhysics;
+            vec3 downrange = toTarget - tmpUp * dot (toTarget, tmpUp);
 
-            // Enforce maximum speed (do not exceed tactical.y)
-            if (maxSpeed > 0.0)
+            if (dot (downrange, downrange) < epsilon)
             {
-                float newSpeed = length (vel);
-
-                if (newSpeed > maxSpeed)
-                {
-                    vel *= (maxSpeed / newSpeed);
-                }
+                downrange = safeNormalize (cross (tmpUp, vec3 (0, 1, 0)));
+            }
+            else
+            {
+                downrange = safeNormalize (downrange);
             }
 
-            pos += vel * deltaTime;
+            vec3 desiredDir = safeNormalize (tmpUp * loftScalar + downrange * (1.0 - loftScalar));
 
-            if (boostTimeLimit > 0.0)
+            // signed plane error (radians)
+            vec3 desiredPlane = safeNormalize (cross (safeNormalize (posPhysics), aim));
+            float crossTrack = asin (clamp (dot (safeNormalize (velPhysics), desiredPlane), -1.0, 1.0));
+
+            // yaw bias proportional to steer and remaining plane error
+            float yawBias = -steer * crossTrack;
+
+            // rotate desiredDir about the local vertical by the bias
+            vec3 axis = safeNormalize (posPhysics);
+            vec3 yawed = desiredDir * cos (yawBias) + cross (axis, desiredDir) * sin (yawBias)
+                         + axis * dot (axis, desiredDir) * (1.0 - cos (yawBias));
+
+            thrustDir = safeNormalize (yawed);
+
+            rk4Thrust (velPhysics, posPhysics, state, thrustAccel,
+                       thrustDir, N, stageBurnTimeElapsed, entities[index]);
+
+ //           entities[index].debug4.w = speed;
+            entities[index].tactical.w = mass;
+        }
+        else if (stateId == STATE_BUS)
+        {
+            thrustDir = (speed > epsilon) ? velPhysics : aim;
+
+            if (boostTimeLimit == 0.0f)
+            {
+                mass = entities[index].tactical.w;
+                rk4Ballistic (velPhysics, posPhysics, mass, state, thrustDir, entities[index]);
+            }
+            else
+            {                
+                rk4Thrust (velPhysics, posPhysics, state, thrustAccel,
+                           thrustDir, N, stageBurnTimeElapsed, entities[index]);
+            }
+        }
+        // reentry and Ballistic stage
+        else if (stateId == STATE_BALLISTIC)
+        {
+            mass = entities[index].tactical.w; // Don't use initial mass
+            aim = length (aimDir) > epsilon ? safeNormalize (aimDir) : up;
+            velDir = (speed > epsilon) ? (velPhysics / speed) : aim;
+            thrustDir = safeNormalize (mix (velDir, aim, steer));
+
+            rk4Ballistic (velPhysics, posPhysics, mass, state, thrustDir, entities[index]);
+        } // END IF-ELSE: if (stateId == STATE_LAUNCH_THRUST)
+
+        if (stateId != STATE_BALLISTIC)
+        {
+            // Update boost time, clamp it to 0.0
+            if (boostTimeLimit > 0.0f)
             {
                 boostTimeLimit -= deltaTime;
+
+                boostTimeLimit = max (0.0f, boostTimeLimit);
+
                 entities[index].tactical.x = boostTimeLimit;
             }
 
-            // If you store elapsed time in metadata.x or tactical.z, test that too
-            if (/*(alt > targetAltitudeThreshold) || */ (boostTimeLimit <= 0.0))
+            // Check for stage change when boost time runs to 0
+            if (boostTimeLimit == 0.0f)
             {
-                entities[index].metadata.z = 20.0;  // STATE_BALLISTIC
-                entities[index].tactical.x = 0.0;   // No more boost time
-                entities[index].metadata.y = 0.0;   // No more thrust
-            }
+                // Bus thrust (boost) time is variable over time for the Bus. When the thrust time runs out, it and
+                // the max thrust time might be updated again based on the missile location.
+                // The CPU will determine when the Bus axial boost runs out and it's time to eject MIRVs and use the
+                // attitude thrusters. When the attitude thrusters are exhausted (or target range is small enough), 
+                // the state will move to ballistic.
+
+                // Decrement stage and test for last stage
+                if (entities[index].guidance1.w > MSL_STAGE_BUS)
+                {
+                    entities[index].tactical.x = 0.0f;   // No more boost time for now, CPU should reset for new stage
+                    entities[index].metadata.y = 0.0f;   // No more thrust for now, CPU should reset for new stage
+
+                    // Drop tank
+                    entities[index].tactical.z = max (structuralMinMass, mass - entities[index].guidance2.y);
+                    entities[index].tactical.w = entities[index].tactical.z;
+
+                    // Trigger the state change. This will be updated once the CPU processes it.
+                    entities[index].guidance3.w = MSL_STAGE_CHANGE;
+
+                    if (entities[index].guidance1.w == MSL_STAGE_3)
+                    {
+                        // No more booster stages, this is where Bus begins
+                        entities[index].metadata.z = STATE_BUS;
+                        entities[index].guidance1.w = MSL_STAGE_BUS;
+                        entities[index].tactical.z = structuralMinMass;
+                    }
+                    else if (entities[index].guidance1.w == MSL_STAGE_2)
+                    {
+                        entities[index].guidance1.w = MSL_STAGE_3;
+                    }
+                    else if (entities[index].guidance1.w == MSL_STAGE_1)
+                    {
+                        entities[index].guidance1.w = MSL_STAGE_2;
+                    }
+                    else if (entities[index].guidance1.w == MSL_STAGE_LAUNCH)
+                    {
+                        entities[index].guidance1.w = MSL_STAGE_1;
+                    }
+                }
+                // We're in a Bus stage, so allow CPU to adjust as needed.
+
+                // TODO: How do we change to ejecting MIRVs?
+                if (entities[index].guidance1.w == MSL_STAGE_BUS)
+                {
+                    // No more Bus thrust left
+                    if (entities[index].metadata.x == 0.0f)
+                    {
+                        entities[index].metadata.z = STATE_BALLISTIC;
+                        entities[index].guidance1.w = MSL_STAGE_BUS2;
+                        entities[index].tactical.z = structuralMinMass;
+                    }
+                    // Make sure we continue processing the CPU Bus guidance
+                    else
+                    {
+                        entities[index].guidance3.w = MSL_STAGE_CONTINUE;
+                    }
+                }
+            }// END-IF: if (boostTimeLimit == 0.0f)
         }
-        else if (stateId == 20.0f)
-        {
-            // STATE_BALLISTIC: True gravitational terminal re-entry curve
-            // Real Newton gravity pull: a = -G * M / r^2
-            // Uses the dynamically passed uniform glGravity parameter
-            // Apply the gravitational acceleration modification vector directly
-            vel += gravityPull * deltaTime;
-            pos += vel * deltaTime;
-        }
-        
+
         // Target Impact Validation Check
         if (length (pos) <= globeRadius)
         {
             // TODO: Maybe want to do something else for missile impact. On CPU side, GPU, both?
-            entities[index].metadata.z = 30.0f; // Terminate entity state slot
-            entities[index].metadata.w = 0.0f;  // Mark slot as DEAD/Recyclable
-            entities[index].tactical.x = 0.0;   // No more boost time
-            entities[index].metadata.y = 0.0;   // No more thrust
-            entities[index].position.xyz = vec3 (0.0f);
-            entities[index].velocity.xyz = vec3 (0.0f);
+            entities[index].metadata.z = STATE_TERMINATED; // Terminate entity state slot
+            entities[index].metadata.w = TYPE_DEAD_SLOT;   // Mark slot as DEAD/Recyclable
+            entities[index].tactical.x = 0.0f;             // No more boost time
+            entities[index].metadata.y = 0.0f;             // No more thrust
+            entities[index].position = vec4 (0.0f);
+            entities[index].velocity = vec4 (0.0f);
+            entities[index].guidance3.w = MSL_STAGE_CHANGE;
+
+            // Update the time before return
+            entities[index].metadata2.w = currentTime;
+
             return;
         }
-    } // END IF-ELSE: if (entityType == 1.0f || entityType == 0.0f || stateId == 30.0f)
+    } // END IF-ELSE: if (entityType == TYPE_SGP4_SATELLITE || entityType == TYPE_DEAD_SLOT ...
 
     // Write the data modifications back into the persistent SSBO
     entities[index].position.xyz = pos;
-    entities[index].velocity.xyz = vel;
-    entities[index].velocity.w = length (vel);
+    
+    // debug
+    entities[index].debug2.w = (length (pos) * EARTH_RADIUS_METERS) - EARTH_RADIUS_METERS;
+    entities[index].debug1.w = framecount;
+
+    // --- live miss diagnostics (unit vectors) ---
+    vec3 posU = normalize (entities[index].position.xyz);
+    vec3 tgtU = normalize (entities[index].guidance1.xyz);
+    float cosA = clamp (dot (posU, tgtU), -1.0, 1.0);
+    float angleRad = acos (cosA);
+    float angleDeg = degrees (angleRad);
+    float missKm = angleRad * EARTH_RADIUS_METERS; // surface distance
+
+    // stash where the existing debug channels can see them
+    entities[index].debug3.w = angleDeg;     // degrees
+    entities[index].debug4.w = missKm;       // km
+    entities[index].debug5.y = cosA;         // raw dot (sanity)
+
+    // Along-track error component
+    vec3 toTarget = tgtU - posU;
+    vec3 velU = safeNormalize (entities[index].velocity.xyz);
+    float alongTrackKm = dot (toTarget, velU) * EARTH_RADIUS_METERS;
+    entities[index].debug5.z = alongTrackKm; // + = long, – = short
+    
+    // Update the time
+    entities[index].metadata2.w = currentTime;
 } // END: main()
+

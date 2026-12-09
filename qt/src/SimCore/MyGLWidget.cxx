@@ -12,6 +12,8 @@ namespace SimCore
 
         makeCurrent();
 
+        m_frameCount = 0;
+
         // 1. EXTRACT THE ACTIVE RENDERING CONTEXT POINTER
         QOpenGLContext* currentCtx = QOpenGLContext::currentContext();
 
@@ -63,7 +65,7 @@ namespace SimCore
         Globe::globeSectors = ::Config::getInstance().DEFAULT_SECTORS;
         Globe::globeStacks = ::Config::getInstance().DEFAULT_STACKS;
 
-        // Setup constant Earth radius using in SGP4 internal value
+        // Setup constant Earth radius using SGP4 internal value
         Globe::earthRadiusKm = libsgp4::kXKMPER;
         Globe::glScaleFactor = Globe::globeRadius / static_cast<float> (Globe::earthRadiusKm);
 
@@ -284,11 +286,12 @@ namespace SimCore
 
         this->makeCurrent();
 
-        // ←←← ADD THIS GUARD ←←←
+        // ←←← SSBO GUARD ←←←
         if (!m_persistentBufferPtr || m_ssboHardwareId == 0)
         {
             ::glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             ::glClearColor (0.0f, 0.0f, 0.1f, 1.0f);
+
             return;
         }
 
@@ -305,7 +308,7 @@ namespace SimCore
         // 3. CONVERT TO FRACTIONAL FLOATING-POINT SECONDS
         // At 3,000 FPS, this evaluates to exactly ~0.0003333f seconds.
         // At a stable 60 FPS, this evaluates to exactly ~0.0166667f seconds.
-        this->m_masterDeltaTimeSec = static_cast<float> (elapsedNano) / 1000000000.0f;
+        this->m_masterDeltaTimeSec = static_cast<float> (elapsedNano) / 1e9f;
 
         // 4. THE APPLICATION UNPAUSE FIREWALL
         // If you drag the window or the OS pauses execution, the delta will spike.
@@ -314,6 +317,13 @@ namespace SimCore
         {
             m_masterDeltaTimeSec = 0.001f; // Standard fallback safe interval step
         }
+
+        // For debug time warping
+        m_masterDeltaTimeSec = m_masterDeltaTimeSec * Globe::timeScale;
+
+        // accumulate
+        m_simTimeSec += m_masterDeltaTimeSec;
+        m_entityManager->setCurrentTime (static_cast<float>(m_simTimeSec));
 
         /*************** Setup and draw the globe *****************/
         ::glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -338,7 +348,7 @@ namespace SimCore
         // 2. Translate matrix using the safe, relative scalar
         view.translate (Globe::m_offset.x(), 
                         Globe::m_offset.y(), 
-                        -dynamicRadiusScalar * Globe::m_zoom
+                        - dynamicRadiusScalar * Globe::m_zoom
                        );
 
         // These rotations let the mouse "orbit" the globe
@@ -347,13 +357,13 @@ namespace SimCore
 
         QMatrix4x4 model;
 
-        // Axial Tilt: Use a NEGATIVE rotation to tilt the North Pole TOWARD the sun in April
+        // Axial Tilt: Use a NEGATIVE rotation to tilt the North Pole TOWARD the sun in April (default tilt is 23.5 deg)
         model.rotate (Globe::m_liveTilt, 1.0f, 0.0f, 0.0f); 
 
         // Real-Time Spin:
         // We use UTC time to avoid local daylight savings confusion
         qint64 msecs = QDateTime::currentDateTimeUtc().time().msecsSinceStartOfDay();
-        float dayFraction = (float)msecs / 86400000.0f;
+        float dayFraction = ((float)msecs / 86400000.0f) * Globe::timeScale;
         
         // Offset calculation: 
         // -90 aligns 0-longitude with 'noon' at 12:00 UTC
@@ -415,8 +425,6 @@ namespace SimCore
         {
             renderRangeRings();
         }
-
-        
 
         /*************** Draw satellites *****************/
         SIM_LOG (LM_DEBUG, "paintGL Begin satellite processing");
@@ -699,16 +707,16 @@ namespace SimCore
 
         this->makeCurrent();
 
-        glViewport(0, 0, w, h);
+        glViewport (0, 0, w, h);
 
         // Update projection matrix used by paintGL()
-        float aspect = static_cast<float>(w) / static_cast<float>(h);
+        float aspect = static_cast<float> (w) / static_cast<float>(h);
         Globe::projectMatrix.setToIdentity();
-        Globe::projectMatrix.perspective(45.0f, aspect, 0.1f, 20000.0f);
+        Globe::projectMatrix.perspective (45.0f, aspect, 0.1f, 20000.0f);
 
         this->update();   // Important: trigger paintGL with new aspect
 
-        SIM_LOG(LM_DEBUG, QString("ResizeGL: %1x%2  aspect=%.3f").arg(w).arg(h).arg(aspect));
+        SIM_LOG (LM_DEBUG, QString ("ResizeGL: %1x%2  aspect=%.3f").arg(w).arg(h).arg(aspect));
     }
 
 
@@ -755,6 +763,7 @@ namespace SimCore
         {
             // 1. Fetch your active city/filter anchor point target vector
             QVector3D targetLocation = m_entityManager->m_tracker->m_filterAnchor;
+            QVector3D launchOrigin;
 
             // If no filter anchor is currently active, default target to the North Pole
             if (!m_entityManager->m_tracker->m_filterActive)
@@ -762,25 +771,44 @@ namespace SimCore
                 targetLocation = QVector3D (0.0f, 1.0f, 0.0f);
             }
 
-            /// =========================================================================
-            // VERIFIED SPHERICAL LAUNCH SCATTER PIPELINE
-            // =========================================================================
-            // Establish the baseline high-altitude threat ceiling in deep space (2.5x planet radius)
-            float launchAltitude = Globe::globeRadius * 1.1f;
-            QVector3D launchOrigin = targetLocation.normalized() * launchAltitude;
+            if (Globe::m_selectedCity)
+            {
+                // Same frame as the label — slightly above surface is already in cityLabelHeight
+                launchOrigin = Utility::latLonToXYZ(
+                                   Globe::m_liveOffset,
+                                   Globe::m_selectedCity->lat,
+                                   Globe::m_selectedCity->lon,
+                                   Globe::cityLabelHeight);   // or Globe::globeRadius * 1.002f if you prefer
 
-            // Fetch a thread-safe random unit vector using your centralized Utility class
-            QVector3D scatterOffset = Utility::randomSphericalVector();
-            
-            // Scale the scatter radius width so threats span a broad tactical grid cone
-            float scatterRadius = Globe::globeRadius * 0.01f;
-            
-            // Apply the directional drift math to randomize the starting launch origin
-            launchOrigin += (scatterOffset * scatterRadius);
+                // Optional: refuse launch-on-self
+                if ((launchOrigin - targetLocation).lengthSquared() < kSamePointDistSq)
+                {
+                    SIM_LOG (LM_WARNING, "Launch site and target are the same");
+                    return;
+                }
 
-            // 2. INJECT THE RANDOM COORDINATES INTO THE GPU DRIVEN PIPELINE
-            // We pass the unique launch position and the city target vector straight down
-            m_entityManager->injectGpuThreat (launchOrigin, targetLocation);            
+                SIM_LOG (LM_INFO, "Ground launch from " + Globe::m_selectedCity->name);
+                m_entityManager->injectGpuThreatFromCity (launchOrigin, targetLocation);
+            }
+            else
+            {
+                /// =========================================================================
+                // VERIFIED SPHERICAL LAUNCH SCATTER PIPELINE
+                // =========================================================================
+                // Establish the baseline high-altitude threat ceiling in deep space (2.5x planet radius)
+                float launchAltitude = Globe::globeRadius * 1.1f;
+                QVector3D launchOrigin = targetLocation.normalized() * launchAltitude;
+
+                // Fetch a thread-safe random unit vector using your centralized Utility class
+                QVector3D scatterOffset = Utility::randomSphericalVector();
+                
+                // Scale the scatter radius width so threats span a broad tactical grid cone
+                float scatterRadius = Globe::globeRadius * 0.01f;
+                
+                // Apply the directional drift math to randomize the starting launch origin
+                launchOrigin += (scatterOffset * scatterRadius);
+                m_entityManager->injectGpuThreat (launchOrigin, targetLocation);
+            }
         }
         else
         {
@@ -790,6 +818,7 @@ namespace SimCore
 
         updateStatus();
     }
+
 
     // Transform mouse handlers
 
@@ -987,6 +1016,7 @@ namespace SimCore
         }
     }
 
+
     QVector3D MyGLWidget::calculateSunDirection()
     {
         // 1. Get Day of Year for Seasonal Tilt (North/South light balance)
@@ -1003,7 +1033,7 @@ namespace SimCore
         // Time of Day: The Sun's longitude (0 longitude is noon)
         float msecs = QTime::currentTime().msecsSinceStartOfDay();
         float dayFraction = msecs / 86400000.0f;
-        float solarLongitude = (dayFraction * 360.0f) + Globe::m_liveOffset;// + 180.0f;
+        float solarLongitude = (dayFraction * 360.0f) + Globe::m_liveOffset;
         
         sunTransform.rotate (solarLongitude, 0.0f, 1.0f, 0.0f);
 
@@ -1012,6 +1042,7 @@ namespace SimCore
         
         return QVector3D (0.0f, 0.0f, 1.0f);
     }
+
 
     void MyGLWidget::initializeGlobePosition()
     {
@@ -1024,6 +1055,7 @@ namespace SimCore
 
         SIM_LOG (LM_INFO, "Globe reset to default position");
     }
+
 
     bool MyGLWidget::initShader (QOpenGLShaderProgram* program, const QString& vPath, const QString& fPath)
     {
@@ -1038,12 +1070,12 @@ namespace SimCore
         return program->link();
     }
 
+
     bool MyGLWidget::setActiveShader (const QString& name)
     {
         if (Globe::m_shaders.contains (name))
         {
             m_program = Globe::m_shaders[name];
-//            update(); // Trigger a repaint with the new pipeline
         }
         else
         {
@@ -1054,33 +1086,15 @@ namespace SimCore
         return true;
     }
 
-    bool MyGLWidget::registerShader_legacy (const QString& name, const QString& vFile, const QString& fFile)
-    {
-        bool result = true;
-
-        QOpenGLShaderProgram* prog = new QOpenGLShaderProgram (this);
-
-        if (prog->addShaderFromSourceFile (QOpenGLShader::Vertex, vFile) &&
-                prog->addShaderFromSourceFile (QOpenGLShader::Fragment, fFile) &&
-                prog->link())
-        {
-            Globe::m_shaders.insert (name, prog);
-//            SIM_LOG (LM_INFO, QString ("Successfully registered shader: %1").arg (name.toStdString()));
-        }
-        else
-        {
-            SIM_LOG (LM_CRITICAL, QString ("CRITICAL: Failed to link shader: %1, %2")
-                     .arg (name.toStdString())
-                     .arg (prog->log().toStdString())
-                    );
-            result = false;
-        }
-
-        return result;
-    }
 
     bool MyGLWidget::registerShader (const QString& name, const QString& vFile, const QString& fFile)
     {
+        SIM_LOG (LM_INFO, QString ("Loading Shader %1: files %2, %3")
+                 .arg (name)
+                 .arg (vFile)
+                 .arg (fFile)
+                );
+
         // SAFE PARSER: Loads and enforces strict 32-bit (4-byte) alignment for SPIR-V
         auto loadSPIRV = [](const QString& filePath, std::vector<uint32_t>& buffer) -> bool
         {
@@ -1233,6 +1247,7 @@ namespace SimCore
         return true;
     }
 
+
     void MyGLWidget::initCapitals (QString filename)
     {
         SIM_LOG (LM_INFO, QString ("Opening City file: %1").arg (filename));
@@ -1297,6 +1312,7 @@ namespace SimCore
 
         SIM_LOG (LM_INFO, QString ("Loaded %1 cities.").arg (Globe::m_capitals.size()));
     }
+
 
     void MyGLWidget::checkLocalCache (const QString& groupKey)
     {
@@ -1421,6 +1437,8 @@ namespace SimCore
 
     void MyGLWidget::renderSatellitePoints (const QMatrix4x4& mvpMatrix)
     {
+        m_frameCount++;
+
         // Fetch total capacity allocation matching your MAX_OBJECTS config setting
         int totalSimulationCap = ::Config::getInstance().MAX_OBJECTS;
 
@@ -1433,9 +1451,12 @@ namespace SimCore
             m_program->bind();
             
             // 2. Inject parameters safely to your hardcoded locations
-            m_program->setUniformValue (0, this->m_masterDeltaTimeSec);   // location 0
-            m_program->setUniformValue (1, Globe::globeRadius);           // location 1
-            m_program->setUniformValue (2, Globe::glGravityConstant);     // location 2
+            m_program->setUniformValue (0, m_entityManager->getCurrentTIme()); // location 0
+            m_program->setUniformValue (1, Globe::globeRadius);                // location 1
+            m_program->setUniformValue (2, Globe::glGravityConstant);          // location 2
+            m_program->setUniformValue (3, Globe::EARTH_ROTATION_SPEED);
+            m_program->setUniformValue (4, Globe::glScaleFactor);
+            m_program->setUniformValue (5, m_frameCount);
 
             ::glBindBufferBase (GL_SHADER_STORAGE_BUFFER, 0, m_ssboHardwareId);
 

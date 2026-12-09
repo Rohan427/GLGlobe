@@ -8,12 +8,13 @@
 #include <cxxabi.h>
 #include <atomic>
 
-#define DEBUG false
+//#define DEBUG false
 
 
 static void signalHandler (int sig)
 {
     const char* sigName = "unknown";
+
     switch (sig)
     {
         case SIGINT:  sigName = "SIGINT";  break;
@@ -22,8 +23,8 @@ static void signalHandler (int sig)
         case SIGSEGV: sigName = "SIGSEGV"; break;
         case SIGABRT: sigName = "SIGABRT"; break;
         case SIGTSTP: sigName = "SIGTSTP"; break;
-        case SIGBUS: sigName = "SIGABRT"; break;
-        case SIGILL: sigName = "SIGBUS"; break;
+        case SIGBUS: sigName = "SIGBUS"; break;
+        case SIGILL: sigName = "SIGILL"; break;
         case SIGFPE: sigName = "SIGFPE"; break;
             // Add more as needed
     }
@@ -81,8 +82,15 @@ int ACE_TMAIN (int argc, ACE_TCHAR *argv[])
 
     // Must load application config parameters first
     ::Config::getInstance().init ("configuration.json");
+    ::Config::getInstance().missileCatalog = new DataObjects::MissileCatalog();
 
-#if DEBUG
+    if (!Utility::initLaunchTables (::Config::getInstance().launchTable, ::Config::getInstance().guidanceTable, ::Config::getInstance().missileCatalog))
+    {
+        ACE_DEBUG ((LM_ERROR, ACE_TEXT ("[%T][%M][TID:%t] %s\n"), "Failed to load missile data"));
+        signalHandler (SIGTERM);
+    }
+
+#if 0
     std::cout << "DEFAULT_LIVEOFFSET " << std::fixed << std::setprecision (5) << ::Config::getInstance().DEFAULT_LIVEOFFSET << std::endl;
     std::cout << "DEFAULT_TILT " << std::fixed << std::setprecision (5) << ::Config::getInstance().DEFAULT_TILT << std::endl;
     std::cout << "DEFAULT_ROTATION X " << std::fixed << std::setprecision (5) << ::Config::getInstance().DEFAULT_ROTATION.x() << std::endl;
@@ -139,5 +147,4 @@ int ACE_TMAIN (int argc, ACE_TCHAR *argv[])
 
     ACE_DEBUG ((LM_INFO, ACE_TEXT ("[%T][%M][TID:%t] %s\n"), "Starting Application"));
     return a.exec();
-
 }
