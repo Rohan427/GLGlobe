@@ -274,6 +274,11 @@ namespace Objects
         bool result = false;
         float dt = currentTimeF - missileData.metadata2.w();
 
+        QVector3D guidanceDir = QVector3D (missileData.velocity.x(),
+                                           missileData.velocity.y(),
+                                           missileData.velocity.z()
+                                          );
+
         //if (dt <= 0.0f)
         //{
         //    std::cout << "No time delta" << std::endl;
@@ -284,8 +289,8 @@ namespace Objects
 
         result = true;
 
-        float maxStep;
-        QVector3D delta;
+        float maxStep = MAX_TURN_RATE * dt;;
+        QVector3D delta = QVector3D (0.0f, 0.0f, 0.0f);
 
         QVector3D velocity = (QVector3D (params.m_velocity.x(), params.m_velocity.y(), params.m_velocity.z())).normalized();
         QVector3D predictedImpact = Globe::Physics::predictImpact (params.m_currentPos, velocity, params, missileData);
@@ -296,51 +301,50 @@ namespace Objects
 //                    (alongTrackError < 0.0f) &&        // and short, not long
                     (missileData.metadata.x() > 0.0f); // and burn time remaining
 
-        QVector3D desired;
-        QVector3D current;
-
-        QVector3D guidanceDir = QVector3D (missileData.velocity.x(),
-                                           missileData.velocity.y(),
-                                           missileData.velocity.z()
-                                          );
+        QVector3D desired = toTarget;
+        QVector3D current = QVector3D (guidanceDir.x(),
+                                       guidanceDir.y(),
+                                       guidanceDir.z()
+                                      );
 //        guidanceDir.normalize();
 
         // Burn axial only while short and time remains
         if (fire)
         {
-            if (missileData.tactical.x() == 0.0f)
+            //if (missileData.tactical.x() == 0.0f)
             {
                 std::cout << "--------------------------------------------------------------------------------------> FIRE BUS" << std::endl;
-                desired = toTarget;
-                current = QVector3D (guidanceDir.x(),
-                                     guidanceDir.y(),
-                                     guidanceDir.z()
-                                    );
 
-                maxStep = MAX_TURN_RATE * dt;
+                // Get the difference between actual target and current target
                 delta = (toTarget - current).normalized();
 
+                // How sharp should we turn?
                 if (delta.length() > maxStep)
                 {
                     delta *= maxStep / delta.length();
                 }
 
+                // Adjust toward the actual target
                 guidanceDir = (current + delta).normalized();
 
                 // Make sure we don't exceed max burn limit and only use short bursts
-                if (missileData.metadata.x() >= MAX_BUS_SEC)
+                if (missileData.tactical.x() <= 0.0f)
                 {
-                    // Reduce the max burn time by how much we're going to use this pass
-                    params.m_axialBurnS = params.m_axialBurnS - MAX_BUS_SEC;
-                    missileData.metadata.setX (params.m_axialBurnS);
-                    missileData.tactical.setX (MAX_BUS_SEC);
+                    if (missileData.metadata.x() >= MAX_BUS_SEC)
+                    {
+                        // Reduce the max burn time by how much we're going to use this pass
+                        params.m_axialBurnS = params.m_axialBurnS - MAX_BUS_SEC;
+                        missileData.metadata.setX (params.m_axialBurnS);
+                        missileData.tactical.setX (MAX_BUS_SEC);
+                    }
+                    // We have less than MAX_BUS_SEC left so use all we have left
+                    else
+                    {
+                        missileData.tactical.setX (missileData.metadata.x());
+                        missileData.metadata.setX (0.0f);
+                    }
                 }
-                // We have less than MAX_BUS_SEC left so use all we have left
-                else
-                {
-                    missileData.tactical.setX (missileData.metadata.x());
-                    missileData.metadata.setX (0.0f);
-                }
+                // Bus is still burning so leave thrust time alone
 
                 missileData.velocity = QVector4D (QVector3D (guidanceDir.x(),
                                                              guidanceDir.y(),
@@ -352,7 +356,7 @@ namespace Objects
         // Turn off Bus if it's on. Mitigates overshoot
         //else
         //{
-        //    std::cout << "Bus disabled" << std::endl;
+        //    std::cout << "BUS DISABLED <-----------------------------------------------------------------------------------" << std::endl;
         //    m_axialBurnS = (m_axialBurnS + missileData.tactical.x());
         //    missileData.metadata.setX (m_axialBurnS);
         //    missileData.tactical.setX (0.0f);
